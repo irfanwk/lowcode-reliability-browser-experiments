@@ -1,0 +1,12 @@
+{
+  "name": "lowcode-reliability-browser-experiments",
+  "version": "1.0.0",
+  "description": "Controlled Playwright Chromium experiments for cross-frame messaging and JS scope isolation",
+  "type": "module",
+  "scripts": {
+    "start": "node run_experiments.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.66.1"
+  }
+}

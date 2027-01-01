@@ -7,7 +7,7 @@
  * Experiment 1: Cross-frame payload delivery (3 isolation modes x 5 strategies x 300 trials = 4,500 trials)
  * Experiment 2: Global scope collisions (2 variants x 8 page sizes x 100 pages = 1,600 page loads; 6,600 widgets/variant)
  *
- * Deterministic Mulberry32 PRNG seeds, real headless Chromium via playwright-core, two local HTTP origins.
+ * Fully deterministic PRNG seed, real headless Chromium via playwright-core, two local HTTP origins.
  */
 
 import http from 'node:http';
@@ -19,6 +19,7 @@ const OUT_DIR = path.resolve(process.env.OUT_DIR || './results');
 fs.mkdirSync(OUT_DIR, { recursive: true });
 const CHROME_PATH = process.env.CHROME_PATH || undefined;
 
+// Deterministic Mulberry32 PRNG
 function makeRng(seed) {
   let a = seed >>> 0;
   return function rng() {
@@ -35,8 +36,12 @@ function wilsonCI(k, n, z = 1.96) {
   const p = k / n;
   const denom = 1 + (z * z) / n;
   const center = (p + (z * z) / (2 * n)) / denom;
-  const half = (z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))) / denom;
-  return [Math.max(0, (center - half) * 100), Math.min(100, (center + half) * 100)];
+  const half =
+    (z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))) / denom;
+  return [
+    Math.max(0, (center - half) * 100),
+    Math.min(100, (center + half) * 100),
+  ];
 }
 
 function quantile(arr, q) {
@@ -61,7 +66,11 @@ function startServer(handler) {
   });
 }
 
-function buildWidgetHtml(trialId, strategy, widgetDelayMs, token) {
+// ============================================================================
+// EXPERIMENT 1: CROSS-FRAME PAYLOAD DELIVERY
+// ============================================================================
+
+function buildWidgetHtml(trialId, strategy, widgetDelayMs, token, parentOrigin) {
   return `<!DOCTYPE html>
 <html><head><meta charset="utf-8"></head><body>
 <script>
@@ -69,6 +78,7 @@ function buildWidgetHtml(trialId, strategy, widgetDelayMs, token) {
   const trialId = ${JSON.stringify(trialId)};
   const strategy = ${JSON.stringify(strategy)};
   const delayMs = ${Number(widgetDelayMs)};
+  const parentOrigin = ${JSON.stringify(parentOrigin)};
   const payload = { trialId: trialId, token: ${JSON.stringify(token)} };
   let lastPayload = null;
 
@@ -76,8 +86,9 @@ function buildWidgetHtml(trialId, strategy, widgetDelayMs, token) {
     lastPayload = payload;
     try { window.__lastPayload = payload; } catch (e) {}
     const sendEpochMs = performance.timeOrigin + performance.now();
+    // Always-present telemetry channel (does not deliver the payload itself)
     try {
-      window.parent.postMessage({ __telemetry: true, trialId: trialId, sendEpochMs: sendEpochMs }, '*');
+      window.parent.postMessage({ __telemetry: true, trialId: trialId, sendEpochMs: sendEpochMs }, parentOrigin);
     } catch (e) {}
 
     if (strategy === 'S1' || strategy === 'S4') {
@@ -89,7 +100,7 @@ function buildWidgetHtml(trialId, strategy, widgetDelayMs, token) {
     }
     if (strategy === 'S2' || strategy === 'S4' || strategy === 'S5') {
       try {
-        window.parent.postMessage({ __ch: 'pm', trialId: trialId, payload: payload }, '*');
+        window.parent.postMessage({ __ch: 'pm', trialId: trialId, payload: payload }, parentOrigin);
       } catch (e) {}
     }
     if (strategy === 'S3' || strategy === 'S4') {
@@ -101,10 +112,12 @@ function buildWidgetHtml(trialId, strategy, widgetDelayMs, token) {
 
   if (strategy === 'S4' || strategy === 'S5') {
     window.addEventListener('message', function(ev) {
+      if (ev.source !== window.parent) return;
+      if (ev.origin !== parentOrigin) return;
       const d = ev.data;
       if (d && d.__ch === 'resend' && d.trialId === trialId && lastPayload) {
         try {
-          window.parent.postMessage({ __ch: 'pm', trialId: trialId, payload: lastPayload }, '*');
+          window.parent.postMessage({ __ch: 'pm', trialId: trialId, payload: lastPayload }, parentOrigin);
         } catch (e) {}
       }
     });
@@ -148,6 +161,7 @@ window.__runBatch = function() {
       };
     }
 
+    // Always-present telemetry listener
     window.addEventListener('message', function(ev) {
       const d = ev.data;
       if (d && d.__telemetry === true && state[d.trialId]) {
@@ -166,6 +180,7 @@ window.__runBatch = function() {
       st.channel = channel;
     }
 
+    // Create all 50 iframes concurrently
     const container = document.getElementById('frames');
     for (const t of trials) {
       const iframe = document.createElement('iframe');
@@ -179,6 +194,7 @@ window.__runBatch = function() {
       container.appendChild(iframe);
       framesByTrial[t.trialId] = iframe;
 
+      // Host registers receiver after random hostDelayMs
       setTimeout(function() {
         const st = state[t.trialId];
         st.registerEpochMs = performance.timeOrigin + performance.now();
@@ -206,6 +222,7 @@ window.__runBatch = function() {
         }
 
         if (strategy === 'S4') {
+          // Direct-read fallback (succeeds only when same-origin)
           try {
             const lp = iframe.contentWindow && iframe.contentWindow.__lastPayload;
             if (lp && lp.trialId === t.trialId) {
@@ -217,13 +234,17 @@ window.__runBatch = function() {
         if (strategy === 'S4' || strategy === 'S5') {
           try {
             if (iframe.contentWindow) {
-              iframe.contentWindow.postMessage({ __ch: 'resend', trialId: t.trialId }, '*');
+              // Sandboxed iframes have an opaque 'null' origin, which postMessage cannot target explicitly.
+              const targetOrigin = mode === 'sandboxed' ? '*' : widgetOrigin;
+              iframe.contentWindow.postMessage({ __ch: 'resend', trialId: t.trialId }, targetOrigin);
             }
           } catch (e) {}
         }
       }, t.hostDelayMs);
     }
 
+    // Wait until max possible delay (800ms) + 1500ms acceptance window
+    // Poll early exit if all 50 delivered and telemetry arrived
     const batchStart = performance.now();
     const check = setInterval(function() {
       const allDelivered = trials.every(function(t) {
@@ -231,6 +252,7 @@ window.__runBatch = function() {
         return st.delivered && st.sendEpochMs !== null && st.registerEpochMs !== null;
       });
       const elapsed = performance.now() - batchStart;
+      // Only finish early if every trial succeeded; otherwise wait full 800 + 1500 + 150ms
       if (allDelivered || elapsed >= 2450) {
         clearInterval(check);
         const out = trials.map(function(t) {
@@ -283,7 +305,15 @@ async function runExperiment1(browser) {
     }
     if (u.pathname === '/widget') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(buildWidgetHtml(u.searchParams.get('trialId'), u.searchParams.get('strategy'), u.searchParams.get('delay'), u.searchParams.get('token')));
+      res.end(
+        buildWidgetHtml(
+          u.searchParams.get('trialId'),
+          u.searchParams.get('strategy'),
+          u.searchParams.get('delay'),
+          u.searchParams.get('token'),
+          srvA.origin
+        )
+      );
       return;
     }
     res.writeHead(404);
@@ -294,7 +324,15 @@ async function runExperiment1(browser) {
     const u = new URL(req.url, 'http://127.0.0.1');
     if (u.pathname === '/widget') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(buildWidgetHtml(u.searchParams.get('trialId'), u.searchParams.get('strategy'), u.searchParams.get('delay'), u.searchParams.get('token')));
+      res.end(
+        buildWidgetHtml(
+          u.searchParams.get('trialId'),
+          u.searchParams.get('strategy'),
+          u.searchParams.get('delay'),
+          u.searchParams.get('token'),
+          srvA.origin
+        )
+      );
       return;
     }
     res.writeHead(404);
@@ -308,6 +346,7 @@ async function runExperiment1(browser) {
 
   const allTrials = [];
   const summaryRows = [];
+
   const context = await browser.newContext();
   const page = await context.newPage();
 
@@ -331,19 +370,33 @@ async function runExperiment1(browser) {
         const batchResults = await page.evaluate(() => window.__runBatch());
         cellTrials.push(...batchResults);
       }
+
       allTrials.push(...cellTrials);
+
       const n = cellTrials.length;
       const delivered = cellTrials.filter((r) => r.delivered);
       const k = delivered.length;
       const rate = (k / n) * 100;
       const [ciLo, ciHi] = wilsonCI(k, n);
-      const latSend = delivered.map((r) => r.latencyFromSendMs).filter((x) => x !== null);
-      const latReady = delivered.map((r) => r.latencyFromReadyMs).filter((x) => x !== null);
+      const latSend = delivered
+        .map((r) => r.latencyFromSendMs)
+        .filter((x) => x !== null);
+      const latReady = delivered
+        .map((r) => r.latencyFromReadyMs)
+        .filter((x) => x !== null);
       const hostLateCount = cellTrials.filter((r) => r.hostLate === true).length;
-      const hostLateLost = cellTrials.filter((r) => r.hostLate === true && !r.delivered).length;
-      const hostReadyLost = cellTrials.filter((r) => r.hostLate === false && !r.delivered).length;
-      summaryRows.push({
-        mode, strategy, delivered: k, trials: n,
+      const hostLateLost = cellTrials.filter(
+        (r) => r.hostLate === true && !r.delivered
+      ).length;
+      const hostReadyLost = cellTrials.filter(
+        (r) => r.hostLate === false && !r.delivered
+      ).length;
+
+      const row = {
+        mode,
+        strategy,
+        delivered: k,
+        trials: n,
         rate_pct: Number(rate.toFixed(4)),
         ci_low_pct: Number(ciLo.toFixed(4)),
         ci_high_pct: Number(ciHi.toFixed(4)),
@@ -351,8 +404,18 @@ async function runExperiment1(browser) {
         p95_send_ms: latSend.length ? Number(quantile(latSend, 0.95).toFixed(2)) : null,
         median_ready_ms: latReady.length ? Number(quantile(latReady, 0.5).toFixed(2)) : null,
         p95_ready_ms: latReady.length ? Number(quantile(latReady, 0.95).toFixed(2)) : null,
-        host_late_count: hostLateCount, host_late_lost: hostLateLost, host_ready_lost: hostReadyLost,
-      });
+        host_late_count: hostLateCount,
+        host_late_lost: hostLateLost,
+        host_ready_lost: hostReadyLost,
+      };
+      summaryRows.push(row);
+      console.log(
+        `  ${mode.padEnd(12)} ${strategy} | ${String(k).padStart(3)}/${n} (${rate
+          .toFixed(1)
+          .padStart(5)}%, CI [${ciLo.toFixed(1)}-${ciHi.toFixed(1)}]) | med=${
+          row.median_send_ms ?? '-'
+        }ms p95=${row.p95_send_ms ?? '-'}ms | hostLate=${hostLateCount} (lost=${hostLateLost}, readyLost=${hostReadyLost})`
+      );
     }
   }
 
@@ -360,14 +423,49 @@ async function runExperiment1(browser) {
   srvA.server.close();
   srvB.server.close();
 
-  const trialHeaders = ['trialId', 'mode', 'strategy', 'widgetDelayMs', 'hostDelayMs', 'hostLate', 'delivered', 'channel', 'latencyFromSendMs', 'latencyFromReadyMs'];
-  fs.writeFileSync(path.join(OUT_DIR, 'exp1_trials.csv'), [trialHeaders.join(',')].concat(allTrials.map((r) => trialHeaders.map((h) => r[h] ?? '').join(','))).join('\n') + '\n');
+  // Save CSVs
+  const trialHeaders = [
+    'trialId',
+    'mode',
+    'strategy',
+    'widgetDelayMs',
+    'hostDelayMs',
+    'hostLate',
+    'delivered',
+    'channel',
+    'latencyFromSendMs',
+    'latencyFromReadyMs',
+  ];
+  const trialLines = [trialHeaders.join(',')].concat(
+    allTrials.map((r) => trialHeaders.map((h) => r[h] ?? '').join(','))
+  );
+  fs.writeFileSync(path.join(OUT_DIR, 'exp1_trials.csv'), trialLines.join('\n') + '\n');
+
   const sumHeaders = Object.keys(summaryRows[0]);
-  fs.writeFileSync(path.join(OUT_DIR, 'exp1_summary.csv'), [sumHeaders.join(',')].concat(summaryRows.map((r) => sumHeaders.map((h) => r[h] ?? '').join(','))).join('\n') + '\n');
+  const sumLines = [sumHeaders.join(',')].concat(
+    summaryRows.map((r) => sumHeaders.map((h) => r[h] ?? '').join(','))
+  );
+  fs.writeFileSync(path.join(OUT_DIR, 'exp1_summary.csv'), sumLines.join('\n') + '\n');
+
   return summaryRows;
 }
 
-const IDENT_POOL = ['data', 'config', 'chart', 'render', 'state', 'init', 'filter', 'table', 'options', 'items'];
+// ============================================================================
+// EXPERIMENT 2: GLOBAL SCOPE COLLISIONS
+// ============================================================================
+
+const IDENT_POOL = [
+  'data',
+  'config',
+  'chart',
+  'render',
+  'state',
+  'init',
+  'filter',
+  'table',
+  'options',
+  'items',
+];
 const DECL_FORMS = ['var', 'let', 'const', 'function'];
 
 function sampleDistinct(pool, count, rng) {
@@ -380,14 +478,54 @@ function sampleDistinct(pool, count, rng) {
 }
 
 function buildExp2Html(variant, widgets) {
-  const scriptBlocks = widgets.map((w) => {
-    const idStr = JSON.stringify(w.id);
-    const decls = w.decls.map(({ name, kind }) => kind === 'function' ? `function ${name}() { return ${idStr}; }` : `${kind} ${name} = ${idStr};`).join('\n  ');
-    const reads = w.decls.map(({ name }) => `(typeof ${name} === 'function' ? ${name}() : ${name})`).join(', ');
-    const body = `${decls}\n  window.__executed[${JSON.stringify(w.id)}] = true;\n  window.__renderers.push(function() { try { window.__rendered[${JSON.stringify(w.id)}] = [${reads}]; } catch (e) { window.__runtimeErr[${JSON.stringify(w.id)}] = String(e); } });`;
-    return variant === 'iife' ? `<script>\n(function() {\n  ${body}\n})();\n</script>` : `<script>\n${body}\n</script>`;
-  }).join('\n');
-  return `<!DOCTYPE html>\n<html><head><meta charset="utf-8"></head><body>\n<script>\nwindow.__executed = {}; window.__rendered = {}; window.__runtimeErr = {}; window.__renderers = []; window.__pageErrors = [];\nwindow.addEventListener('error', function(e) { window.__pageErrors.push(e.message || String(e)); });\n</script>\n${scriptBlocks}\n<script>\nfor (const fn of window.__renderers) { fn(); }\nwindow.__exp2Done = true;\n</script>\n</body></html>`;
+  const scriptBlocks = widgets
+    .map((w) => {
+      const idStr = JSON.stringify(w.id);
+      const decls = w.decls
+        .map(({ name, kind }) => {
+          if (kind === 'function') {
+            return `function ${name}() { return ${idStr}; }`;
+          }
+          return `${kind} ${name} = ${idStr};`;
+        })
+        .join('\n  ');
+      const reads = w.decls
+        .map(({ name }) => `(typeof ${name} === 'function' ? ${name}() : ${name})`)
+        .join(', ');
+      const body = `${decls}
+  window.__executed[${JSON.stringify(w.id)}] = true;
+  window.__renderers.push(function() {
+    try {
+      window.__rendered[${JSON.stringify(w.id)}] = [${reads}];
+    } catch (e) {
+      window.__runtimeErr[${JSON.stringify(w.id)}] = String(e);
+    }
+  });`;
+      if (variant === 'iife') {
+        return `<script>\n(function() {\n  ${body}\n})();\n</script>`;
+      }
+      return `<script>\n${body}\n</script>`;
+    })
+    .join('\n');
+
+  return `<!DOCTYPE html>
+<html><head><meta charset="utf-8"></head><body>
+<script>
+window.__executed = {};
+window.__rendered = {};
+window.__runtimeErr = {};
+window.__renderers = [];
+window.__pageErrors = [];
+window.addEventListener('error', function(e) {
+  window.__pageErrors.push(e.message || String(e));
+});
+</script>
+${scriptBlocks}
+<script>
+for (const fn of window.__renderers) { fn(); }
+window.__exp2Done = true;
+</script>
+</body></html>`;
 }
 
 async function runExperiment2(browser) {
@@ -396,75 +534,178 @@ async function runExperiment2(browser) {
   const pageSizes = [1, 2, 4, 6, 8, 10, 15, 20];
   const PAGES_PER_SIZE = 100;
   const variants = ['global', 'iife'];
+
   let activeHtml = '';
   const srv = await startServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(activeHtml);
   });
+
   const context = await browser.newContext();
   const page = await context.newPage();
+
   const pageRows = [];
   const summaryRows = [];
 
   for (const variant of variants) {
     for (const N of pageSizes) {
-      let totalWidgets = 0, correctCount = 0, syntaxErrCount = 0, silentFailCount = 0, runtimeErrCount = 0;
+      let totalWidgets = 0;
+      let correctCount = 0;
+      let syntaxErrCount = 0;
+      let silentFailCount = 0;
+      let runtimeErrCount = 0;
+
       for (let p = 1; p <= PAGES_PER_SIZE; p++) {
         const widgets = [];
         for (let w = 1; w <= N; w++) {
           const names = sampleDistinct(IDENT_POOL, 3, rng);
-          const decls = names.map((name) => ({ name, kind: DECL_FORMS[Math.floor(rng() * DECL_FORMS.length)] }));
+          const decls = names.map((name) => ({
+            name,
+            kind: DECL_FORMS[Math.floor(rng() * DECL_FORMS.length)],
+          }));
           widgets.push({ id: `W${w}`, decls });
         }
+
         activeHtml = buildExp2Html(variant, widgets);
-        await page.goto(`${srv.origin}/page?v=${variant}&n=${N}&p=${p}`, { waitUntil: 'load' });
-        const res = await page.evaluate(() => ({ executed: window.__executed, rendered: window.__rendered, runtimeErr: window.__runtimeErr }));
-        let pCorrect = 0, pSyntax = 0, pSilent = 0, pRuntime = 0;
+        await page.goto(`${srv.origin}/page?v=${variant}&n=${N}&p=${p}`, {
+          waitUntil: 'load',
+        });
+
+        const res = await page.evaluate(() => ({
+          executed: window.__executed,
+          rendered: window.__rendered,
+          runtimeErr: window.__runtimeErr,
+          pageErrors: window.__pageErrors,
+        }));
+
+        let pCorrect = 0;
+        let pSyntax = 0;
+        let pSilent = 0;
+        let pRuntime = 0;
+
         for (const w of widgets) {
           totalWidgets++;
-          if (!res.executed[w.id]) { pSyntax++; syntaxErrCount++; }
-          else if (res.runtimeErr[w.id]) { pRuntime++; runtimeErrCount++; }
-          else {
+          if (!res.executed[w.id]) {
+            pSyntax++;
+            syntaxErrCount++;
+          } else if (res.runtimeErr[w.id]) {
+            pRuntime++;
+            runtimeErrCount++;
+          } else {
             const vals = res.rendered[w.id] || [];
-            if (vals.length === 3 && vals.every((v) => v === w.id)) { pCorrect++; correctCount++; }
-            else { pSilent++; silentFailCount++; }
+            if (vals.length === 3 && vals.every((v) => v === w.id)) {
+              pCorrect++;
+              correctCount++;
+            } else {
+              pSilent++;
+              silentFailCount++;
+            }
           }
         }
-        pageRows.push({ variant, N, page: p, correct: pCorrect, syntax_error: pSyntax, silent_failure: pSilent, runtime_error: pRuntime });
+
+        pageRows.push({
+          variant,
+          N,
+          page: p,
+          correct: pCorrect,
+          syntax_error: pSyntax,
+          silent_failure: pSilent,
+          runtime_error: pRuntime,
+        });
       }
+
       const eq5Bound = Math.pow(35 / 120, N - 1) * 100;
-      summaryRows.push({
-        variant, N, pages: PAGES_PER_SIZE, total_widgets: totalWidgets,
-        correct_count: correctCount, syntax_error_count: syntaxErrCount, silent_failure_count: silentFailCount, runtime_error_count: runtimeErrCount,
-        correct_pct: Number(((correctCount / totalWidgets) * 100).toFixed(4)),
-        syntax_error_pct: Number(((syntaxErrCount / totalWidgets) * 100).toFixed(4)),
-        silent_failure_pct: Number(((silentFailCount / totalWidgets) * 100).toFixed(4)),
-        runtime_error_pct: Number(((runtimeErrCount / totalWidgets) * 100).toFixed(4)),
+      const correctPct = (correctCount / totalWidgets) * 100;
+      const syntaxPct = (syntaxErrCount / totalWidgets) * 100;
+      const silentPct = (silentFailCount / totalWidgets) * 100;
+      const runtimePct = (runtimeErrCount / totalWidgets) * 100;
+
+      const row = {
+        variant,
+        N,
+        pages: PAGES_PER_SIZE,
+        total_widgets: totalWidgets,
+        correct_count: correctCount,
+        syntax_error_count: syntaxErrCount,
+        silent_failure_count: silentFailCount,
+        runtime_error_count: runtimeErrCount,
+        correct_pct: Number(correctPct.toFixed(4)),
+        syntax_error_pct: Number(syntaxPct.toFixed(4)),
+        silent_failure_pct: Number(silentPct.toFixed(4)),
+        runtime_error_pct: Number(runtimePct.toFixed(4)),
         eq5_bound_pct: Number(eq5Bound.toFixed(4)),
-      });
+      };
+      summaryRows.push(row);
+      console.log(
+        `  ${variant.padEnd(6)} N=${String(N).padStart(2)} | total=${String(
+          totalWidgets
+        ).padStart(4)} | correct=${correctPct.toFixed(1).padStart(5)}% | syntax=${syntaxPct
+          .toFixed(1)
+          .padStart(5)}% | silent=${silentPct.toFixed(1).padStart(5)}% | runtime=${runtimePct
+          .toFixed(1)
+          .padStart(4)}% | eq5=${eq5Bound.toFixed(2)}%`
+      );
     }
   }
+
   await context.close();
   srv.server.close();
+
   const pHeaders = Object.keys(pageRows[0]);
-  fs.writeFileSync(path.join(OUT_DIR, 'exp2_pages.csv'), [pHeaders.join(',')].concat(pageRows.map((r) => pHeaders.map((h) => r[h]).join(','))).join('\n') + '\n');
+  fs.writeFileSync(
+    path.join(OUT_DIR, 'exp2_pages.csv'),
+    [pHeaders.join(',')]
+      .concat(pageRows.map((r) => pHeaders.map((h) => r[h]).join(',')))
+      .join('\n') + '\n'
+  );
+
   const sHeaders = Object.keys(summaryRows[0]);
-  fs.writeFileSync(path.join(OUT_DIR, 'exp2_summary.csv'), [sHeaders.join(',')].concat(summaryRows.map((r) => sHeaders.map((h) => r[h]).join(','))).join('\n') + '\n');
+  fs.writeFileSync(
+    path.join(OUT_DIR, 'exp2_summary.csv'),
+    [sHeaders.join(',')]
+      .concat(summaryRows.map((r) => sHeaders.map((h) => r[h]).join(',')))
+      .join('\n') + '\n'
+  );
+
   return summaryRows;
 }
 
 async function main() {
   const t0 = Date.now();
-  const launchOpts = { headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] };
+  const launchOpts = {
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox'],
+  };
   if (CHROME_PATH) launchOpts.executablePath = CHROME_PATH;
   const browser = await chromium.launch(launchOpts);
   const version = browser.version();
+  console.log(`Browser: Chromium ${version}`);
+
   const exp1 = await runExperiment1(browser);
   const exp2 = await runExperiment2(browser);
+
   await browser.close();
-  const elapsedSec = Number(((Date.now() - t0) / 1000).toFixed(1));
-  fs.writeFileSync(path.join(OUT_DIR, 'experiment_results.json'), JSON.stringify({ timestamp_utc: new Date().toISOString(), node_version: process.version, chromium_version: version, platform: `${process.platform}-${process.arch}`, elapsed_seconds: elapsedSec, exp1_seed: 20261221, exp2_seed: 20261222, exp1_summary: exp1, exp2_summary: exp2 }, null, 2) + '\n');
-  console.log(`Done in ${elapsedSec}s -> ${OUT_DIR}/experiment_results.json`);
+  const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
+
+  const meta = {
+    timestamp_utc: new Date().toISOString(),
+    node_version: process.version,
+    chromium_version: version,
+    platform: `${process.platform}-${process.arch}`,
+    elapsed_seconds: Number(elapsedSec),
+    exp1_seed: 20261221,
+    exp2_seed: 20261222,
+    exp1_summary: exp1,
+    exp2_summary: exp2,
+  };
+  fs.writeFileSync(
+    path.join(OUT_DIR, 'experiment_results.json'),
+    JSON.stringify(meta, null, 2) + '\n'
+  );
+  console.log(`\nDone in ${elapsedSec}s -> ${OUT_DIR}/experiment_results.json`);
 }
 
-main().catch((err) => { console.error(err); process.exit(1); });
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
